@@ -222,6 +222,7 @@ typedef struct VTEncContext {
     pthread_cond_t  cv_sample_sent;
 
     int async_error;
+    int session_invalid;
 
     BufNode *q_head;
     BufNode *q_tail;
@@ -650,6 +651,12 @@ static void vtenc_output_callback(
     }
 
     if (status) {
+        if (status == kVTInvalidSessionErr) {
+            vtctx->session_invalid = 1;
+            av_log(avctx, AV_LOG_WARNING,
+                   "DBG_session_invalid set in output callback: status=%d session=%p in=%"PRId64" out=%"PRId64"\n",
+                   (int)status, vtctx->session, vtctx->frame_ct_in, vtctx->frame_ct_out);
+        }
         av_log(avctx, AV_LOG_ERROR, "Error encoding frame: %d\n", (int)status);
         set_async_error(vtctx, AVERROR_EXTERNAL);
         return;
@@ -2351,11 +2358,20 @@ static int create_cv_pixel_buffer(AVCodecContext   *avctx,
 
         vtstatus = VTCompressionSessionPrepareToEncodeFrames(vtctx->session);
         if (vtstatus == kVTInvalidSessionErr) {
-            CFRelease(vtctx->session);
+            /* Releasing an invalid session can block inside VT teardown. */
+            av_log(avctx, AV_LOG_WARNING,
+                   "DBG_session_invalid detected during pixel buffer pool fetch, recreating session: session=%p in=%"PRId64" out=%"PRId64"\n",
+                   vtctx->session, vtctx->frame_ct_in, vtctx->frame_ct_out);
             vtctx->session = NULL;
+            vtctx->session_invalid = 0;
             status = vtenc_configure_encoder(avctx);
-            if (status == 0)
+            if (status == 0) {
+                vtctx->session_invalid = 0;
                 pix_buf_pool = VTCompressionSessionGetPixelBufferPool(vtctx->session);
+                av_log(avctx, AV_LOG_WARNING,
+                       "DBG_session_invalid restart complete: new_session=%p\n",
+                       vtctx->session);
+            }
         }
         if (!pix_buf_pool) {
             av_log(avctx, AV_LOG_ERROR, "Could not get pixel buffer pool.\n");
@@ -2411,6 +2427,7 @@ static int vtenc_send_frame(AVCodecContext *avctx,
     CVPixelBufferRef cv_img = NULL;
     AVFrameSideData *side_data = NULL;
     ExtraSEI *sei = NULL;
+    int retry = 0;
     int status = create_cv_pixel_buffer(avctx, frame, &cv_img);
 
     if (status) return status;
@@ -2449,10 +2466,40 @@ static int vtenc_send_frame(AVCodecContext *avctx,
         NULL
     );
 
+    if (status == kVTInvalidSessionErr && !retry) {
+        retry = 1;
+        av_log(avctx, AV_LOG_WARNING,
+               "DBG_session_invalid retrying encode frame with new session: old_session=%p pts=%"PRId64" in=%"PRId64" out=%"PRId64"\n",
+               vtctx->session, frame->pts, vtctx->frame_ct_in, vtctx->frame_ct_out);
+        vtctx->session = NULL;
+        vtctx->session_invalid = 0;
+        status = vtenc_configure_encoder(avctx);
+        if (status == 0) {
+            av_log(avctx, AV_LOG_WARNING,
+                   "DBG_session_invalid retry encode frame on new session=%p\n",
+                   vtctx->session);
+            status = VTCompressionSessionEncodeFrame(
+                vtctx->session,
+                cv_img,
+                time,
+                kCMTimeInvalid,
+                frame_dict,
+                sei,
+                NULL
+            );
+        }
+    }
+
     if (frame_dict) CFRelease(frame_dict);
     CFRelease(cv_img);
 
     if (status) {
+        if (status == kVTInvalidSessionErr) {
+            vtctx->session_invalid = 1;
+            av_log(avctx, AV_LOG_WARNING,
+                   "DBG_session_invalid set in encode frame: status=%d session=%p pts=%"PRId64" in=%"PRId64" out=%"PRId64"\n",
+                   status, vtctx->session, frame->pts, vtctx->frame_ct_in, vtctx->frame_ct_out);
+        }
         av_log(avctx, AV_LOG_ERROR, "Error: cannot encode frame: %d\n", status);
         return AVERROR_EXTERNAL;
     }
@@ -2490,10 +2537,23 @@ static av_cold int vtenc_frame(
     } else if(!vtctx->flushing) {
         vtctx->flushing = true;
 
+        if (vtctx->session_invalid) {
+            av_log(avctx, AV_LOG_WARNING,
+                   "DBG_session_invalid skipping flush in vtenc_frame: session=%p in=%"PRId64" out=%"PRId64"\n",
+                   vtctx->session, vtctx->frame_ct_in, vtctx->frame_ct_out);
+            status = AVERROR_EXTERNAL;
+            goto end_nopkt;
+        }
         status = VTCompressionSessionCompleteFrames(vtctx->session,
                                                     kCMTimeIndefinite);
 
         if (status) {
+            if (status == kVTInvalidSessionErr) {
+                vtctx->session_invalid = 1;
+                av_log(avctx, AV_LOG_WARNING,
+                       "DBG_session_invalid set in flush: status=%d session=%p in=%"PRId64" out=%"PRId64"\n",
+                       status, vtctx->session, vtctx->frame_ct_in, vtctx->frame_ct_out);
+            }
             av_log(avctx, AV_LOG_ERROR, "Error flushing frames: %d\n", status);
             status = AVERROR_EXTERNAL;
             goto end_nopkt;
@@ -2536,11 +2596,13 @@ static int vtenc_populate_extradata(AVCodecContext   *avctx,
 {
     VTEncContext *vtctx = avctx->priv_data;
     int status;
+    int retry = 0;
     CVPixelBufferPoolRef pool = NULL;
     CVPixelBufferRef pix_buf = NULL;
     CMTime time;
     CMSampleBufferRef buf = NULL;
 
+retry_session:
     status = vtenc_create_encoder(avctx,
                                   codec_type,
                                   profile_level,
@@ -2551,6 +2613,7 @@ static int vtenc_populate_extradata(AVCodecContext   *avctx,
                                   &vtctx->session);
     if (status)
         goto pe_cleanup;
+    vtctx->session_invalid = 0;
 
     pool = VTCompressionSessionGetPixelBufferPool(vtctx->session);
     if(!pool){
@@ -2578,7 +2641,25 @@ static int vtenc_populate_extradata(AVCodecContext   *avctx,
                                              NULL,
                                              NULL);
 
+    if (status == kVTInvalidSessionErr && !retry) {
+        retry = 1;
+        av_log(avctx, AV_LOG_WARNING,
+               "DBG_session_invalid retrying extradata encode with new session: old_session=%p\n",
+               vtctx->session);
+        vtctx->session = NULL;
+        vtctx->session_invalid = 0;
+        CVPixelBufferRelease(pix_buf);
+        pix_buf = NULL;
+        goto retry_session;
+    }
+
     if (status) {
+        if (status == kVTInvalidSessionErr) {
+            vtctx->session_invalid = 1;
+            av_log(avctx, AV_LOG_WARNING,
+                   "DBG_session_invalid set in extradata encode: status=%d session=%p\n",
+                   status, vtctx->session);
+        }
         av_log(avctx,
                AV_LOG_ERROR,
                "Error sending frame for extradata: %d\n",
@@ -2588,10 +2669,35 @@ static int vtenc_populate_extradata(AVCodecContext   *avctx,
     }
 
     //Populates extradata - output frames are flushed and param sets are available.
+    if (vtctx->session_invalid) {
+        av_log(avctx, AV_LOG_WARNING,
+               "DBG_session_invalid skipping extradata flush: session=%p\n",
+               vtctx->session);
+        status = AVERROR_EXTERNAL;
+        goto pe_cleanup;
+    }
     status = VTCompressionSessionCompleteFrames(vtctx->session,
                                                 kCMTimeIndefinite);
 
+    if (status == kVTInvalidSessionErr && !retry) {
+        retry = 1;
+        av_log(avctx, AV_LOG_WARNING,
+               "DBG_session_invalid retrying extradata flush with new session: old_session=%p\n",
+               vtctx->session);
+        vtctx->session = NULL;
+        vtctx->session_invalid = 0;
+        CVPixelBufferRelease(pix_buf);
+        pix_buf = NULL;
+        goto retry_session;
+    }
+
     if (status) {
+        if (status == kVTInvalidSessionErr) {
+            vtctx->session_invalid = 1;
+            av_log(avctx, AV_LOG_WARNING,
+                   "DBG_session_invalid set in extradata flush: status=%d session=%p\n",
+                   status, vtctx->session);
+        }
         status = AVERROR_EXTERNAL;
         goto pe_cleanup;
     }
@@ -2608,10 +2714,16 @@ static int vtenc_populate_extradata(AVCodecContext   *avctx,
 
 pe_cleanup:
     CVPixelBufferRelease(pix_buf);
-    if(vtctx->session)
+    /* Releasing an invalid session can block inside VT teardown. */
+    if (vtctx->session && vtctx->session_invalid)
+        av_log(avctx, AV_LOG_WARNING,
+               "DBG_session_invalid skipping CFRelease in extradata cleanup: session=%p\n",
+               vtctx->session);
+    if(vtctx->session && !vtctx->session_invalid)
         CFRelease(vtctx->session);
 
     vtctx->session = NULL;
+    vtctx->session_invalid = 0;
     vtctx->frame_ct_out = 0;
 
     av_assert0(status != 0 || (avctx->extradata && avctx->extradata_size > 0));
@@ -2629,13 +2741,28 @@ static av_cold int vtenc_close(AVCodecContext *avctx)
         return 0;
     }
 
-    VTCompressionSessionCompleteFrames(vtctx->session,
-                                       kCMTimeIndefinite);
+    if (!vtctx->session_invalid) {
+        OSStatus status = VTCompressionSessionCompleteFrames(vtctx->session,
+                                                             kCMTimeIndefinite);
+        if (status == kVTInvalidSessionErr) {
+            vtctx->session_invalid = 1;
+            av_log(avctx, AV_LOG_WARNING,
+                   "DBG_session_invalid set in close flush: status=%d session=%p in=%"PRId64" out=%"PRId64"\n",
+                   (int)status, vtctx->session, vtctx->frame_ct_in, vtctx->frame_ct_out);
+        }
+    }
     clear_frame_queue(vtctx);
     pthread_cond_destroy(&vtctx->cv_sample_sent);
     pthread_mutex_destroy(&vtctx->lock);
-    CFRelease(vtctx->session);
+    /* Releasing an invalid session can block inside VT teardown. */
+    if (vtctx->session_invalid)
+        av_log(avctx, AV_LOG_WARNING,
+               "DBG_session_invalid skipping CFRelease in close: session=%p in=%"PRId64" out=%"PRId64"\n",
+               vtctx->session, vtctx->frame_ct_in, vtctx->frame_ct_out);
+    if (!vtctx->session_invalid)
+        CFRelease(vtctx->session);
     vtctx->session = NULL;
+    vtctx->session_invalid = 0;
 
     if (vtctx->color_primaries) {
         CFRelease(vtctx->color_primaries);
